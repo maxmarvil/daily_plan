@@ -77,7 +77,11 @@ export async function loadMonthTasks(
   );
 }
 
-/** Счётчики задач по дням диапазона — для зимы/пикера переноса. */
+/**
+ * Счётчики строк по дням диапазона — для зимы/пикера переноса.
+ * Считаем и оригиналы, и переносы: тепловая карта показывает занятость дня,
+ * а не число «уникальных» задач.
+ */
 export async function loadRangeCounts(
   db: Database,
   from: string,
@@ -145,18 +149,23 @@ async function executeWithRetry(
     } catch (error) {
       lastError = error;
       const message = String(error);
-      // UNIQUE/constraint — можно попробовать ещё раз; прочее — сразу наверх.
-      if (!/UNIQUE|constraint/i.test(message)) throw error;
+      // Повтор имеет смысл только для коллизии (day, position);
+      // CHECK/FK/NOT NULL второй раз дадут ту же ошибку — сразу наверх.
+      if (!/UNIQUE constraint failed/i.test(message)) throw error;
     }
   }
   throw lastError;
 }
 
+/**
+ * Отдельные индексы на каждое вхождение плейсхолдера (`$1`…`$n`): значения
+ * идут строго по порядку, не нужно помнить, как sqlx считает повторы.
+ */
 const INSERT_TASK_SQL = `
   INSERT INTO tasks (day, position, text, created_at, updated_at)
   SELECT $1,
-         (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE day = $1),
-         $2, $3, $3
+         (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE day = $2),
+         $3, $4, $5
 `;
 
 /** Вставляет задачу в день; возвращает rowsAffected (1 или 0). */
@@ -165,7 +174,14 @@ export async function insertTask(
   day: string,
   text: string,
 ): Promise<number> {
-  return executeWithRetry(db, INSERT_TASK_SQL, [day, text, new Date().toISOString()]);
+  const createdAt = new Date().toISOString();
+  return executeWithRetry(db, INSERT_TASK_SQL, [
+    day,
+    day,
+    text,
+    createdAt,
+    createdAt,
+  ]);
 }
 
 export async function updateTaskText(
@@ -180,26 +196,29 @@ export async function updateTaskText(
   ]);
 }
 
-/** done — свойство оригинала: у переноса переключаем состояние оригинала. */
+/**
+ * done — свойство оригинала: у переноса переключаем состояние оригинала.
+ * Инверсия считается в SQL, чтобы capture и календарь не перезаписали
+ * друг друга снимком, снятым до переключения.
+ */
 export async function setTaskDone(
   db: Database,
-  task: Pick<TaskRow, "id" | "source_id" | "is_done">,
+  task: Pick<TaskRow, "id" | "source_id">,
 ): Promise<void> {
   const targetId = task.source_id ?? task.id;
-  await db.execute(`UPDATE tasks SET is_done = $1, updated_at = $2 WHERE id = $3`, [
-    task.is_done ? 0 : 1,
-    new Date().toISOString(),
-    targetId,
-  ]);
+  await db.execute(
+    `UPDATE tasks SET is_done = 1 - is_done, updated_at = $1 WHERE id = $2`,
+    [new Date().toISOString(), targetId],
+  );
 }
 
 const INSERT_TRANSFER_SQL = `
   INSERT INTO tasks (day, position, text, source_id, created_at, updated_at)
   SELECT $1,
-         (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE day = $1),
-         '', $2, $3, $3
+         (SELECT COALESCE(MAX(position), 0) + 1 FROM tasks WHERE day = $2),
+         '', $3, $4, $5
   WHERE NOT EXISTS (
-    SELECT 1 FROM tasks WHERE source_id = $2 AND day = $1
+    SELECT 1 FROM tasks WHERE source_id = $6 AND day = $7
   )
 `;
 
@@ -209,10 +228,15 @@ export async function insertTransfer(
   targetDay: string,
   sourceId: number,
 ): Promise<number> {
+  const createdAt = new Date().toISOString();
   return executeWithRetry(db, INSERT_TRANSFER_SQL, [
     targetDay,
+    targetDay,
     sourceId,
-    new Date().toISOString(),
+    createdAt,
+    createdAt,
+    sourceId,
+    targetDay,
   ]);
 }
 

@@ -15,6 +15,8 @@ use tauri_plugin_sql::{Builder as SqlBuilder, Migration, MigrationKind};
 pub const DEFAULT_SHORTCUT: &str = "CmdOrCtrl+Shift+D";
 /// Комбинация по умолчанию для быстрого создания новой задачи.
 pub const DEFAULT_NEW_TASK_SHORTCUT: &str = "CmdOrCtrl+Shift+N";
+/// Комбинация по умолчанию для календаря в режиме месяца.
+pub const DEFAULT_CALENDAR_SHORTCUT: &str = "CmdOrCtrl+Alt+K";
 
 /// Каталог бэкапов внутри app_config_dir.
 const BACKUP_DIR: &str = "backups";
@@ -37,30 +39,36 @@ fn default_new_task_shortcut() -> Shortcut {
         .expect("DEFAULT_NEW_TASK_SHORTCUT должен быть корректной комбинацией")
 }
 
-/// Сейчас зарегистрированная глобальная комбинация вызова окна.
+fn default_calendar_shortcut() -> Shortcut {
+    Shortcut::from_str(DEFAULT_CALENDAR_SHORTCUT)
+        .expect("DEFAULT_CALENDAR_SHORTCUT должен быть корректной комбинацией")
+}
+
+/// Зарегистрированная глобальная комбинация: значение + признак того, что она
+/// реально висит в ОС.
 ///
 /// `registered` важен: без него state «врёт» после неудачной регистрации
 /// дефолта и сеттеры отвечают Ok, не зарегистрировав комбинацию.
-struct ActiveShortcut {
+struct ShortcutSlot {
+    label: &'static str,
     shortcut: Mutex<Shortcut>,
     registered: AtomicBool,
 }
 
-impl Default for ActiveShortcut {
-    fn default() -> Self {
+impl ShortcutSlot {
+    fn new(label: &'static str, default: Shortcut) -> Self {
         Self {
-            shortcut: Mutex::new(default_shortcut()),
+            label,
+            shortcut: Mutex::new(default),
             registered: AtomicBool::new(false),
         }
     }
-}
 
-impl ActiveShortcut {
     fn current(&self) -> Result<Shortcut, String> {
         self.shortcut
             .lock()
             .map(|s| *s)
-            .map_err(|_| "shortcut state poisoned".to_string())
+            .map_err(|_| self.poisoned_error())
     }
 
     fn is_registered(&self) -> bool {
@@ -68,49 +76,81 @@ impl ActiveShortcut {
     }
 
     fn mark_registered(&self, shortcut: Shortcut) -> Result<(), String> {
-        *self
-            .shortcut
-            .lock()
-            .map_err(|_| "shortcut state poisoned")? = shortcut;
+        *self.shortcut.lock().map_err(|_| self.poisoned_error())? = shortcut;
         self.registered.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn poisoned_error(&self) -> String {
+        format!("{}: состояние повреждено", self.label)
+    }
+}
+
+/// Сейчас зарегистрированная глобальная комбинация вызова окна.
+struct ActiveShortcut(ShortcutSlot);
+
+impl Default for ActiveShortcut {
+    fn default() -> Self {
+        Self(ShortcutSlot::new("шорткат вызова окна", default_shortcut()))
+    }
+}
+
+impl std::ops::Deref for ActiveShortcut {
+    type Target = ShortcutSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
 /// Сейчас зарегистрированная глобальная комбинация создания новой задачи.
-struct ActiveNewTaskShortcut {
-    shortcut: Mutex<Shortcut>,
-    registered: AtomicBool,
-}
+struct ActiveNewTaskShortcut(ShortcutSlot);
 
 impl Default for ActiveNewTaskShortcut {
     fn default() -> Self {
-        Self {
-            shortcut: Mutex::new(default_new_task_shortcut()),
-            registered: AtomicBool::new(false),
-        }
+        Self(ShortcutSlot::new(
+            "шорткат новой задачи",
+            default_new_task_shortcut(),
+        ))
     }
 }
 
-impl ActiveNewTaskShortcut {
-    fn current(&self) -> Result<Shortcut, String> {
-        self.shortcut
-            .lock()
-            .map(|s| *s)
-            .map_err(|_| "new-task shortcut state poisoned".to_string())
-    }
+impl std::ops::Deref for ActiveNewTaskShortcut {
+    type Target = ShortcutSlot;
 
-    fn is_registered(&self) -> bool {
-        self.registered.load(Ordering::SeqCst)
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
+}
 
-    fn mark_registered(&self, shortcut: Shortcut) -> Result<(), String> {
-        *self
-            .shortcut
-            .lock()
-            .map_err(|_| "new-task shortcut state poisoned")? = shortcut;
-        self.registered.store(true, Ordering::SeqCst);
-        Ok(())
+/// Сейчас зарегистрированная глобальная комбинация открытия календаря.
+struct ActiveCalendarShortcut(ShortcutSlot);
+
+impl Default for ActiveCalendarShortcut {
+    fn default() -> Self {
+        Self(ShortcutSlot::new(
+            "шорткат календаря",
+            default_calendar_shortcut(),
+        ))
+    }
+}
+
+impl std::ops::Deref for ActiveCalendarShortcut {
+    type Target = ShortcutSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Режим, в котором шорткат открывает календарь («month»). Читается один раз
+/// при создании окна календаря и сбрасывается: обычное открытие календаря
+/// (из трея или кнопки) всегда стартует в режиме года.
+struct CalendarView(Mutex<String>);
+
+impl Default for CalendarView {
+    fn default() -> Self {
+        Self(Mutex::new("year".to_string()))
     }
 }
 
@@ -326,27 +366,6 @@ fn parse_shortcut(input: &str) -> Result<Shortcut, String> {
     Ok(shortcut)
 }
 
-fn shortcut_in_use(
-    app: &AppHandle,
-    want: &Shortcut,
-    excluding_capture: bool,
-    excluding_new_task: bool,
-) -> Result<bool, String> {
-    if !excluding_capture {
-        let state = app.state::<ActiveShortcut>();
-        if state.is_registered() && &state.current()? == want {
-            return Ok(true);
-        }
-    }
-    if !excluding_new_task {
-        let state = app.state::<ActiveNewTaskShortcut>();
-        if state.is_registered() && &state.current()? == want {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Сначала регистрируем новую комбинацию и только после успеха снимаем
 /// старую — при ошибке остаёмся на рабочей клавише.
 fn swap_global_shortcut(app: &AppHandle, current: Shortcut, new: Shortcut) -> Result<(), String> {
@@ -355,12 +374,61 @@ fn swap_global_shortcut(app: &AppHandle, current: Shortcut, new: Shortcut) -> Re
         .map_err(|e| format!("Не удалось зарегистрировать «{new}»: {e}"))?;
 
     if let Err(e) = app.global_shortcut().unregister(current) {
+        // Снимаем новую: пользователю остаётся рабочая старая комбинация.
         let _ = app.global_shortcut().unregister(new);
         return Err(format!(
-            "Новая комбинация зарегистрирована, но не удалось снять старую «{current}»: {e}"
+            "Не удалось снять старую комбинацию «{current}»: {e}. Осталась прежняя."
         ));
     }
     Ok(())
+}
+
+/// Откат после сбоя `mark_registered`: state не знает о новой комбинации,
+/// поэтому возвращаем в ОС прежнюю — иначе клавиша повиснет «мёртвой».
+fn rollback_registration(app: &AppHandle, previous: Shortcut, new: Shortcut) {
+    let _ = app.global_shortcut().unregister(new);
+    let _ = app.global_shortcut().register(previous);
+}
+
+/// Общая логика смены комбинации: `slot` — меняемый слот, `others` — слоты,
+/// у которых проверяем занятость (комбинации не должны пересекаться).
+fn apply_shortcut(
+    app: &AppHandle,
+    slot: &ShortcutSlot,
+    others: &[&ShortcutSlot],
+    shortcut: &str,
+) -> Result<String, String> {
+    let new = parse_shortcut(shortcut)?;
+    let current = slot.current()?;
+
+    if current == new {
+        if slot.is_registered() {
+            return Ok(new.to_string());
+        }
+        // Комбинация совпадает с сохранённой в state, но не зарегистрирована
+        // (например, дефолт не удалось занять при старте): только регистрируем.
+        app.global_shortcut()
+            .register(new)
+            .map_err(|e| format!("Не удалось зарегистрировать «{new}»: {e}"))?;
+        if let Err(e) = slot.mark_registered(new) {
+            let _ = app.global_shortcut().unregister(new);
+            return Err(e);
+        }
+        return Ok(new.to_string());
+    }
+
+    for other in others {
+        if other.is_registered() && other.current()? == new {
+            return Err(format!("Эта комбинация уже используется ({})", other.label));
+        }
+    }
+
+    swap_global_shortcut(app, current, new)?;
+    if let Err(e) = slot.mark_registered(new) {
+        rollback_registration(app, current, new);
+        return Err(e);
+    }
+    Ok(new.to_string())
 }
 
 #[tauri::command]
@@ -370,6 +438,11 @@ fn get_shortcut(state: State<'_, ActiveShortcut>) -> Result<String, String> {
 
 #[tauri::command]
 fn get_new_task_shortcut(state: State<'_, ActiveNewTaskShortcut>) -> Result<String, String> {
+    state.current().map(|s| s.to_string())
+}
+
+#[tauri::command]
+fn get_calendar_shortcut(state: State<'_, ActiveCalendarShortcut>) -> Result<String, String> {
     state.current().map(|s| s.to_string())
 }
 
@@ -385,54 +458,66 @@ fn new_task_shortcut_registered(state: State<'_, ActiveNewTaskShortcut>) -> bool
     state.is_registered()
 }
 
+/// Реально ли зарегистрирована комбинация открытия календаря.
+#[tauri::command]
+fn calendar_shortcut_registered(state: State<'_, ActiveCalendarShortcut>) -> bool {
+    state.is_registered()
+}
+
 /// Меняет глобальную комбинацию вызова окна.
 #[tauri::command]
 fn set_shortcut(app: AppHandle, shortcut: String) -> Result<String, String> {
-    let new = parse_shortcut(&shortcut)?;
-    let state = app.state::<ActiveShortcut>();
-    let current = state.current()?;
-    if current == new {
-        if state.is_registered() {
-            return Ok(new.to_string());
-        }
-        // Комбинация совпадает с сохранённой в state, но не зарегистрирована
-        // (например, дефолт не удалось занять при старте): только регистрируем.
-        app.global_shortcut()
-            .register(new)
-            .map_err(|e| format!("Не удалось зарегистрировать «{new}»: {e}"))?;
-        state.mark_registered(new)?;
-        return Ok(new.to_string());
-    }
-    if shortcut_in_use(&app, &new, true, false)? {
-        return Err("Эта комбинация уже используется для создания новой задачи".into());
-    }
-    swap_global_shortcut(&app, current, new)?;
-    state.mark_registered(new)?;
-    Ok(new.to_string())
+    let capture = app.state::<ActiveShortcut>();
+    let new_task = app.state::<ActiveNewTaskShortcut>();
+    let calendar = app.state::<ActiveCalendarShortcut>();
+    apply_shortcut(
+        &app,
+        capture.inner(),
+        &[new_task.inner(), calendar.inner()],
+        &shortcut,
+    )
 }
 
 /// Меняет глобальную комбинацию создания новой задачи.
 #[tauri::command]
 fn set_new_task_shortcut(app: AppHandle, shortcut: String) -> Result<String, String> {
-    let new = parse_shortcut(&shortcut)?;
-    let state = app.state::<ActiveNewTaskShortcut>();
-    let current = state.current()?;
-    if current == new {
-        if state.is_registered() {
-            return Ok(new.to_string());
-        }
-        app.global_shortcut()
-            .register(new)
-            .map_err(|e| format!("Не удалось зарегистрировать «{new}»: {e}"))?;
-        state.mark_registered(new)?;
-        return Ok(new.to_string());
-    }
-    if shortcut_in_use(&app, &new, false, true)? {
-        return Err("Эта комбинация уже используется для вызова окна".into());
-    }
-    swap_global_shortcut(&app, current, new)?;
-    state.mark_registered(new)?;
-    Ok(new.to_string())
+    let capture = app.state::<ActiveShortcut>();
+    let new_task = app.state::<ActiveNewTaskShortcut>();
+    let calendar = app.state::<ActiveCalendarShortcut>();
+    apply_shortcut(
+        &app,
+        new_task.inner(),
+        &[capture.inner(), calendar.inner()],
+        &shortcut,
+    )
+}
+
+/// Меняет глобальную комбинацию открытия календаря.
+#[tauri::command]
+fn set_calendar_shortcut(app: AppHandle, shortcut: String) -> Result<String, String> {
+    let capture = app.state::<ActiveShortcut>();
+    let new_task = app.state::<ActiveNewTaskShortcut>();
+    let calendar = app.state::<ActiveCalendarShortcut>();
+    apply_shortcut(
+        &app,
+        calendar.inner(),
+        &[capture.inner(), new_task.inner()],
+        &shortcut,
+    )
+}
+
+/// Режим, в котором шорткат открывает календарь. Читается один раз при
+/// создании окна календаря; после чтения сбрасывается в «year», чтобы обычное
+/// открытие календаря не наследовало режим последнего шортката.
+#[tauri::command]
+fn get_calendar_view(state: State<'_, CalendarView>) -> Result<String, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "состояние календаря повреждено".to_string())?;
+    let view = guard.clone();
+    *guard = "year".to_string();
+    Ok(view)
 }
 
 /// Проверяет формат `YYYY-MM-DD` (защита от path traversal в имени бэкапа).
@@ -461,6 +546,8 @@ fn backup_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// Готовит путь для ежедневного бэкапа. `Ok(None)` — бэкап за этот день уже есть.
 /// Сам снимок делает фронтенд через `VACUUM INTO` (корректно для WAL).
+/// Гонку между окнами (оба получили `Some(path)`) закрывает фронт: проигравший
+/// игнорирует «already exists» от SQLite, снимок-победитель корректен.
 #[tauri::command]
 fn prepare_backup(app: AppHandle, day: String) -> Result<Option<String>, String> {
     if !is_valid_day(&day) {
@@ -474,12 +561,10 @@ fn prepare_backup(app: AppHandle, day: String) -> Result<Option<String>, String>
 }
 
 /// Удаляет старые бэкапы, оставляя `keep` новейших (по умолчанию BACKUP_KEEP).
+/// `keep = 0` — удалить все снимки.
 #[tauri::command]
 fn prune_backups(app: AppHandle, keep: Option<u32>) -> Result<(), String> {
-    let keep = keep.unwrap_or(BACKUP_KEEP);
-    if keep == 0 {
-        return Ok(());
-    }
+    let keep = keep.unwrap_or(BACKUP_KEEP) as usize;
     let dir = backup_dir(&app)?;
     let entries = std::fs::read_dir(&dir)
         .map_err(|e| format!("Не удалось прочитать каталог бэкапов: {e}"))?;
@@ -492,11 +577,17 @@ fn prune_backups(app: AppHandle, keep: Option<u32>) -> Result<(), String> {
         })
         .collect();
     files.sort();
-    let keep = keep as usize;
-    if files.len() > keep {
-        for old in &files[..files.len() - keep] {
-            let _ = std::fs::remove_file(old);
+    let mut failed: Vec<String> = Vec::new();
+    for old in &files[..files.len().saturating_sub(keep)] {
+        if let Err(e) = std::fs::remove_file(old) {
+            failed.push(format!("{}: {e}", old.display()));
         }
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "Не удалось удалить старые бэкапы: {}",
+            failed.join("; ")
+        ));
     }
     Ok(())
 }
@@ -577,18 +668,39 @@ pub fn run() {
                             .map(|s| &s == shortcut)
                             .unwrap_or(false);
 
+                    let calendar_state = app.state::<ActiveCalendarShortcut>();
+                    let is_calendar = calendar_state.is_registered()
+                        && calendar_state
+                            .current()
+                            .map(|s| &s == shortcut)
+                            .unwrap_or(false);
+
                     if is_capture {
                         if let Some(win) = app.get_webview_window("main") {
                             toggle_capture_window(app, &win);
                         }
                     } else if is_new_task {
                         show_capture(app, "new-task-shortcut");
+                    } else if is_calendar {
+                        // флаг для окна, которое ещё не создано (событие может
+                        // прийти раньше, чем фронтенд зарегистрирует listener)
+                        if let Ok(mut view) = app.state::<CalendarView>().0.lock() {
+                            *view = "month".to_string();
+                        }
+                        if let Err(e) = open_calendar(app.clone()) {
+                            log_line(app, format!("не удалось открыть календарь: {e}"));
+                        }
+                        if let Err(e) = app.emit("calendar-month", ()) {
+                            log_line(app, format!("не удалось отправить calendar-month: {e}"));
+                        }
                     }
                 })
                 .build(),
         )
         .manage(ActiveShortcut::default())
         .manage(ActiveNewTaskShortcut::default())
+        .manage(ActiveCalendarShortcut::default())
+        .manage(CalendarView::default())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -600,6 +712,8 @@ pub fn run() {
             match gs.register(capture) {
                 Ok(()) => {
                     if let Err(e) = app.state::<ActiveShortcut>().mark_registered(capture) {
+                        // state не обновился — снимаем: без него обработчик клавишу не узнает
+                        let _ = gs.unregister(capture);
                         log_line(app.handle(), format!("состояние шортката вызова окна: {e}"));
                     }
                 }
@@ -622,6 +736,8 @@ pub fn run() {
                         .state::<ActiveNewTaskShortcut>()
                         .mark_registered(new_task)
                     {
+                        // state не обновился — снимаем: без него обработчик клавишу не узнает
+                        let _ = gs.unregister(new_task);
                         log_line(
                             app.handle(),
                             format!("состояние шортката новой задачи: {e}"),
@@ -639,13 +755,36 @@ pub fn run() {
                 }
             }
 
+            let calendar = default_calendar_shortcut();
+            match gs.register(calendar) {
+                Ok(()) => {
+                    if let Err(e) = app
+                        .state::<ActiveCalendarShortcut>()
+                        .mark_registered(calendar)
+                    {
+                        let _ = gs.unregister(calendar);
+                        log_line(app.handle(), format!("состояние шортката календаря: {e}"));
+                    }
+                }
+                Err(e) => {
+                    log_line(
+                        app.handle(),
+                        format!("не удалось зарегистрировать шорткат календаря: {e}"),
+                    );
+                    if !fallback_opened {
+                        let _ = open_settings(app.handle().clone());
+                    }
+                }
+            }
+
             if let Err(e) = build_tray(app.handle()) {
                 log_line(app.handle(), format!("не удалось создать tray-меню: {e}"));
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            // main-окно — единственный вход в capture; закрывать его нельзя.
+            // main-окно — вход в capture: крестик/⌘W только скрывают его,
+            // приложение продолжает жить в трее.
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
@@ -661,8 +800,12 @@ pub fn run() {
             set_shortcut,
             get_new_task_shortcut,
             set_new_task_shortcut,
+            get_calendar_shortcut,
+            set_calendar_shortcut,
+            get_calendar_view,
             shortcut_registered,
             new_task_shortcut_registered,
+            calendar_shortcut_registered,
             prepare_backup,
             prune_backups
         ])
@@ -679,7 +822,11 @@ mod tests {
 
     #[test]
     fn default_shortcuts_are_parseable_and_have_modifiers() {
-        for value in [DEFAULT_SHORTCUT, DEFAULT_NEW_TASK_SHORTCUT] {
+        for value in [
+            DEFAULT_SHORTCUT,
+            DEFAULT_NEW_TASK_SHORTCUT,
+            DEFAULT_CALENDAR_SHORTCUT,
+        ] {
             let shortcut = Shortcut::from_str(value).expect("default shortcut must parse");
             assert!(!shortcut.mods.is_empty(), "{value} must have a modifier");
         }
@@ -714,6 +861,7 @@ mod tests {
         assert!(parse_shortcut("Command+Shift+D").is_ok());
         assert!(parse_shortcut("Control+Alt+5").is_ok());
         assert!(parse_shortcut("CmdOrCtrl+Shift+N").is_ok());
+        assert!(parse_shortcut("CmdOrCtrl+Alt+K").is_ok());
     }
 
     #[test]

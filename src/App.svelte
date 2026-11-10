@@ -14,6 +14,7 @@
   import {
     SETTING_CAPTURE_SHORTCUT,
     SETTING_NEW_TASK_SHORTCUT,
+    SETTING_CALENDAR_SHORTCUT,
     getSetting,
   } from "./lib/settings";
   import { combosEqual } from "./lib/shortcut";
@@ -32,6 +33,21 @@
   let pendingDone: Set<number> = $state(new Set());
   let error = $state("");
 
+  // подсветка связных задач: перенос ↔ оригинал и все переносы оригинала
+  let hoverId: number | null = $state(null);
+  const highlighted = $derived.by(() => {
+    const ids = new Set<number>();
+    if (hoverId === null) return ids;
+    ids.add(hoverId);
+    const hovered = tasks.find((t) => t.id === hoverId);
+    if (!hovered) return ids;
+    if (hovered.source_id !== null) ids.add(hovered.source_id);
+    for (const t of tasks) {
+      if (t.source_id === hoverId) ids.add(t.id);
+    }
+    return ids;
+  });
+
   // защита от stale-ответов при быстрых переключениях/обновлениях
   let loadTicket = 0;
 
@@ -39,6 +55,22 @@
   function focus(el: HTMLTextAreaElement) {
     el.focus();
     el.setSelectionRange(el.value.length, el.value.length);
+  }
+
+  // подсветка связных задач без a11y-предупреждений: обработчики наведения
+  // вешаются на контейнер строки декоративно (клавиатурой строка не управляется)
+  function hoverPair(el: HTMLElement, id: () => number) {
+    const enter = () => (hoverId = id());
+    const leave = () => (hoverId = null);
+    el.addEventListener("mouseenter", enter);
+    el.addEventListener("mouseleave", leave);
+    return {
+      update: (next: () => number) => id = next,
+      destroy: () => {
+        el.removeEventListener("mouseenter", enter);
+        el.removeEventListener("mouseleave", leave);
+      },
+    };
   }
 
   async function refresh() {
@@ -79,11 +111,7 @@
     const targetDay = todayStr();
     if (targetDay !== day) day = targetDay;
     try {
-      const affected = await insertTask(db, targetDay, text);
-      if (affected === 0) {
-        error = "Не удалось сохранить задачу";
-        return;
-      }
+      await insertTask(db, targetDay, text);
       adding = false;
       draft = "";
       await refresh();
@@ -178,6 +206,11 @@
         read: "get_new_task_shortcut",
         apply: "set_new_task_shortcut",
       },
+      {
+        key: SETTING_CALENDAR_SHORTCUT,
+        read: "get_calendar_shortcut",
+        apply: "set_calendar_shortcut",
+      },
     ];
     for (const shortcut of shortcuts) {
       try {
@@ -200,7 +233,15 @@
         day: todayStr(),
       });
       if (!path) return;
-      await loaded.execute("VACUUM INTO $1", [path]);
+      try {
+        await loaded.execute("VACUUM INTO $1", [path]);
+      } catch (e) {
+        // prepare_backup проверяет путь, а снимок делает уже фронт: если два
+        // окна стартовали одновременно, снимок создаёт победитель, проигравший
+        // получает «already exists» — это не ошибка для пользователя.
+        if (!/already exists/i.test(String(e))) throw e;
+        return;
+      }
       await invoke("prune_backups", { keep: 7 });
     } catch (e) {
       console.error("Не удалось создать бэкап БД:", e);
@@ -223,8 +264,12 @@
       });
 
     const onShown = async () => {
-      if (!syncDay() && editing) {
-        // глобальный шорткат не присылает blur — сохраняем правку, а не теряем текст
+      // syncDay() на границе суток сбрасывает editing — правку сохраняем в
+      // любом случае: глобальный шорткат не присылает blur, терять текст нельзя
+      const pending = editing;
+      syncDay();
+      if (pending) {
+        editing = pending;
         await saveEdit();
       }
       if (!editing) {
@@ -334,6 +379,8 @@
           class="task"
           class:transfer={task.source_id !== null}
           class:done={task.is_done}
+          class:highlight={highlighted.has(task.id)}
+          use:hoverPair={() => task.id}
         >
           <button
             class="task-main"
@@ -486,7 +533,8 @@
     padding: 7px 8px;
     border-radius: 8px;
     box-shadow: inset 0 0 0 1.5px var(--accent);
-    margin-bottom: 5px;
+    /* увеличенный отступ: пульсация рамки при подсветке не наезжает на соседей */
+    margin-bottom: 10px;
   }
 
   .task.transfer {
@@ -504,6 +552,28 @@
 
   .task:hover {
     background: var(--hover);
+  }
+
+  /* подсветка связных задач (наведение): медленная пульсация рамки + тон */
+  .task.highlight {
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+    animation: task-pulse 1.8s ease-in-out infinite;
+  }
+
+  .task.transfer.highlight {
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+  }
+
+  @keyframes task-pulse {
+    0%,
+    100% {
+      box-shadow: inset 0 0 0 2px
+        color-mix(in srgb, var(--accent) 45%, transparent);
+    }
+    50% {
+      box-shadow: inset 0 0 0 3px var(--accent),
+        0 0 0 2.5px color-mix(in srgb, var(--accent) 45%, transparent);
+    }
   }
 
   .task-main {

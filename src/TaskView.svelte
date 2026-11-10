@@ -31,26 +31,40 @@
   let error = $state("");
   let composer: HTMLTextAreaElement | null = $state(null);
 
+  // защита от stale-ответов: tasks-changed может прийти, пока предыдущая
+  // загрузка (2-3 последовательных await) ещё не завершилась
+  let loadTicket = 0;
+
   async function loadAll() {
     if (!db) return;
+    const database = db;
+    const ticket = ++loadTicket;
     try {
-      const own = await loadRawTask(db, windowTaskId);
+      const own = await loadRawTask(database, windowTaskId);
+      if (ticket !== loadTicket) return;
       let resolved = own;
       if (own?.source_id != null) {
-        resolved = await loadRawTask(db, own.source_id);
-        if (!resolved) {
+        const source = await loadRawTask(database, own.source_id);
+        if (ticket !== loadTicket) return;
+        if (!source) {
           originalMissing = true;
           task = null;
           comments = [];
           error = "";
           return;
         }
+        resolved = source;
       }
+      const nextComments = resolved
+        ? await loadComments(database, resolved.id)
+        : [];
+      if (ticket !== loadTicket) return;
       originalMissing = false;
       task = resolved;
-      comments = resolved ? await loadComments(db, resolved.id) : [];
+      comments = nextComments;
       error = "";
     } catch (e) {
+      if (ticket !== loadTicket) return;
       error = `Не удалось загрузить задачу: ${String(e)}`;
     }
   }
@@ -100,6 +114,11 @@
   }
 
   onMount(() => {
+    if (!Number.isInteger(windowTaskId)) {
+      error = `Некорректная метка окна задачи: «${label}»`;
+      return;
+    }
+
     getDb()
       .then(async (loaded) => {
         db = loaded;

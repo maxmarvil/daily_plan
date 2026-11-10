@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   DEFAULT_SHORTCUT,
+  DEFAULT_CALENDAR_SHORTCUT,
   comboFromEvent,
   combosEqual,
   formatCombo,
@@ -73,6 +74,24 @@ describe("comboFromEvent", () => {
       "Control+Enter",
     );
   });
+
+  it("parses function keys (branch uses e.key, not e.code)", () => {
+    expect(comboFromEvent(key("F5", "F5", { ctrl: true, meta: true }))).toBe(
+      "Control+Command+F5",
+    );
+    expect(comboFromEvent(key("F24", "F24", { meta: true }))).toBe(
+      "Command+F24",
+    );
+  });
+
+  it("returns null for codes global-hotkey cannot name", () => {
+    expect(comboFromEvent(key("IntlBackslash", "\\", { meta: true }))).toBeNull();
+    expect(comboFromEvent(key("AudioVolumeUp", "AudioVolumeUp", { meta: true }))).toBeNull();
+  });
+
+  it("accepts Shift as the only modifier (Rust rejects it later)", () => {
+    expect(comboFromEvent(key("KeyD", "D", { shift: true }))).toBe("Shift+D");
+  });
 });
 
 describe("normalizeCombo", () => {
@@ -117,6 +136,10 @@ describe("formatCombo", () => {
 
   it("renders default shortcut for mac", () => {
     expect(formatCombo(DEFAULT_SHORTCUT, true)).toBe("⌘ ⇧ D");
+  });
+
+  it("renders calendar default shortcut for mac", () => {
+    expect(formatCombo(DEFAULT_CALENDAR_SHORTCUT, true)).toBe("⌘ ⌥ K");
   });
 
   it("renders Rust display form", () => {

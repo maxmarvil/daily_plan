@@ -7,6 +7,7 @@
   import {
     WEEKDAYS,
     MONTHS_RU,
+    addDays,
     buildMonthCells,
     cap,
     dateStr,
@@ -14,6 +15,9 @@
     monthBounds,
     shortDayLabel,
     taskCountWord,
+    todayStr,
+    weekDays,
+    weekStart,
     yearBounds,
   } from "./lib/dates";
   import {
@@ -25,12 +29,21 @@
     type TaskRow,
   } from "./lib/tasks";
 
-  type Mode = "year" | "month";
+  type Mode = "year" | "month" | "week" | "day";
+
+  const MODES: { key: Mode; label: string }[] = [
+    { key: "day", label: "День" },
+    { key: "week", label: "Неделя" },
+    { key: "month", label: "Месяц" },
+    { key: "year", label: "Год" },
+  ];
 
   let db = $state<Awaited<ReturnType<typeof getDb>> | null>(null);
   let mode: Mode = $state("year");
   let year: number = $state(new Date().getFullYear());
   let month: number = $state(new Date().getMonth());
+  // курсор режимов «день»/«неделя»
+  let cursorDay: string = $state(todayStr());
   let counts: Record<string, number> = $state({});
   let rows: TaskRow[] = $state([]);
   let loading = $state(false);
@@ -47,9 +60,28 @@
   let tooltip: { text: string; x: number; y: number } | null = $state(null);
   let tooltipTimer: ReturnType<typeof setTimeout> | null = $state(null);
 
-  const title = $derived(
-    mode === "year" ? String(year) : `${cap(MONTHS_RU[month])} ${year}`,
-  );
+  const title = $derived.by(() => {
+    if (mode === "year") return String(year);
+    if (mode === "month") return `${cap(MONTHS_RU[month])} ${year}`;
+    if (mode === "week") return weekTitle(cursorDay);
+    return dayLabel(cursorDay);
+  });
+
+  /** Заголовок недели: «17–23 марта 2026» / «31 марта – 6 апреля 2026». */
+  function weekTitle(cursor: string): string {
+    const start = weekStart(cursor);
+    const end = new Date(
+      start.getFullYear(),
+      start.getMonth(),
+      start.getDate() + 6,
+    );
+    const fmt = (d: Date, opts: Intl.DateTimeFormatOptions) =>
+      d.toLocaleDateString("ru-RU", opts);
+    if (start.getMonth() === end.getMonth()) {
+      return `${fmt(start, { day: "numeric" })}–${fmt(end, { day: "numeric", month: "long", year: "numeric" })}`;
+    }
+    return `${fmt(start, { day: "numeric", month: "long" })} – ${fmt(end, { day: "numeric", month: "long", year: "numeric" })}`;
+  }
 
   const monthsGrid = $derived(
     Array.from({ length: 12 }, (_, m) => ({
@@ -58,14 +90,39 @@
     })),
   );
 
-  const daysGrouped = $derived.by(() => {
+  /** Группы «день → задачи» для списочных режимов: неделя показывает все 7
+   * дней (включая пустые), день — один, месяц — только дни с задачами. */
+  const displayGroups = $derived.by(() => {
     const map = new Map<string, TaskRow[]>();
     for (const row of rows) {
       const list = map.get(row.day);
       if (list) list.push(row);
       else map.set(row.day, [row]);
     }
+    if (mode === "week") {
+      return weekDays(cursorDay).map(
+        (d) => [d, map.get(d) ?? []] as [string, TaskRow[]],
+      );
+    }
+    if (mode === "day") {
+      return [[cursorDay, map.get(cursorDay) ?? []] as [string, TaskRow[]]];
+    }
     return [...map.entries()];
+  });
+
+  // подсветка связных задач: перенос ↔ оригинал и все переносы оригинала
+  let hoverId: number | null = $state(null);
+  const highlighted = $derived.by(() => {
+    const ids = new Set<number>();
+    if (hoverId === null) return ids;
+    ids.add(hoverId);
+    const hovered = rows.find((t) => t.id === hoverId);
+    if (!hovered) return ids;
+    if (hovered.source_id !== null) ids.add(hovered.source_id);
+    for (const t of rows) {
+      if (t.source_id === hoverId) ids.add(t.id);
+    }
+    return ids;
   });
 
   const pickDays = $derived.by(() => {
@@ -106,20 +163,39 @@
     }
   }
 
-  async function loadMonth() {
+  /** Диапазон дат для списочных режимов (месяц/неделя/день). */
+  function rangeFor(
+    m: Mode,
+    y: number,
+    mo: number,
+    cursor: string,
+  ): [string, string] | null {
+    if (m === "month") return monthBounds(y, mo);
+    if (m === "day") return [cursor, cursor];
+    if (m === "week") {
+      const days = weekDays(cursor);
+      return [days[0], days[6]];
+    }
+    return null;
+  }
+
+  /** Загружает задачи текущего диапазона (месяц/неделя/день). */
+  async function loadList() {
     if (!db) return;
-    const [myYear, myMonth] = [year, month];
+    const range = rangeFor(mode, year, month, cursorDay);
+    if (!range) return;
+    const [from, to] = range;
     const ticket = ++loadTicket;
     loading = true;
     rows = [];
     try {
-      const [from, to] = monthBounds(myYear, myMonth);
       const next = await loadMonthTasks(db, from, to);
+      const current = rangeFor(mode, year, month, cursorDay);
       if (
         ticket !== loadTicket ||
-        mode !== "month" ||
-        year !== myYear ||
-        month !== myMonth
+        !current ||
+        current[0] !== from ||
+        current[1] !== to
       ) {
         return;
       }
@@ -127,17 +203,23 @@
       error = "";
     } catch (e) {
       if (ticket === loadTicket) {
-        error = `Не удалось загрузить месяц: ${String(e)}`;
+        error = `Не удалось загрузить задачи: ${String(e)}`;
       }
     } finally {
       if (ticket === loadTicket) loading = false;
     }
   }
 
+  function refreshData() {
+    if (!db) return;
+    if (mode === "year") void loadYear();
+    else void loadList();
+  }
+
   $effect(() => {
     if (!db) return;
     if (mode === "year") void loadYear();
-    else void loadMonth();
+    else void loadList();
   });
 
   // данные для пикера переноса: счётчики целевого месяца и уже занятые дни
@@ -173,17 +255,34 @@
     transferring = null;
     if (mode === "year") {
       year += dir;
-    } else {
+    } else if (mode === "month") {
       const d = new Date(year, month + dir, 1);
       year = d.getFullYear();
       month = d.getMonth();
+    } else {
+      cursorDay = addDays(cursorDay, mode === "week" ? 7 * dir : dir);
     }
   }
 
   function goToday() {
+    transferring = null;
     const d = new Date();
     year = d.getFullYear();
     month = d.getMonth();
+    cursorDay = todayStr();
+  }
+
+  function setMode(m: Mode) {
+    transferring = null;
+    // при входе в день/неделю из года/месяца курсор — в просматриваемый месяц
+    if ((m === "week" || m === "day") && mode !== "week" && mode !== "day") {
+      const now = new Date();
+      cursorDay =
+        year === now.getFullYear() && month === now.getMonth()
+          ? todayStr()
+          : dateStr(new Date(year, month, 1));
+    }
+    mode = m;
   }
 
   function openDay(day: string) {
@@ -241,8 +340,10 @@
     transferring = null;
     try {
       await insertTransfer(db, targetDay, source.id);
+      // если цель вне видимого диапазона — переключаемся на её месяц
       const [targetYear, targetMonth] = targetDay.split("-").map(Number);
-      if (targetYear !== year || targetMonth - 1 !== month) {
+      const range = rangeFor(mode, year, month, cursorDay);
+      if (!range || targetDay < range[0] || targetDay > range[1]) {
         year = targetYear;
         month = targetMonth - 1;
         mode = "month";
@@ -251,6 +352,22 @@
     } catch (e) {
       error = `Не удалось перенести задачу: ${String(e)}`;
     }
+  }
+
+  // подсветка связных задач без a11y-предупреждений: обработчики наведения
+  // вешаются на контейнер строки декоративно (клавиатурой строка не управляется)
+  function hoverPair(el: HTMLElement, id: () => number) {
+    const enter = () => (hoverId = id());
+    const leave = () => (hoverId = null);
+    el.addEventListener("mouseenter", enter);
+    el.addEventListener("mouseleave", leave);
+    return {
+      update: (next: () => number) => (id = next),
+      destroy: () => {
+        el.removeEventListener("mouseenter", enter);
+        el.removeEventListener("mouseleave", leave);
+      },
+    };
   }
 
   function scheduleTooltip(day: string, el: HTMLElement) {
@@ -317,9 +434,24 @@
 
     const unlistenTasks = listen("tasks-changed", () => {
       if (disposed || !db) return;
-      if (mode === "year") void loadYear();
-      else void loadMonth();
+      refreshData();
     });
+
+    // шорткат календаря открывает окно сразу в режиме «месяц»: живое окно
+    // переключает событие, а свежесозданное — читает сохранённый режим
+    const unlistenCalendarMonth = listen("calendar-month", () => {
+      if (disposed) return;
+      transferring = null;
+      mode = "month";
+    });
+    void (async () => {
+      try {
+        const view = await invoke<string>("get_calendar_view");
+        if (!disposed && view === "month") mode = "month";
+      } catch {
+        // не критично: останется режим по умолчанию
+      }
+    })();
 
     const onVisibility = () => {
       if (document.hidden) hideTooltip();
@@ -330,8 +462,7 @@
     const onFocus = () => {
       hideTooltip();
       if (disposed || !db) return;
-      if (mode === "year") void loadYear();
-      else void loadMonth();
+      refreshData();
     };
     const onBlur = () => hideTooltip();
     window.addEventListener("focus", onFocus);
@@ -344,6 +475,7 @@
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
       void unlistenTasks.then((f) => f());
+      void unlistenCalendarMonth.then((f) => f());
     };
   });
 </script>
@@ -359,26 +491,15 @@
       <button class="today" onclick={goToday}>Сегодня</button>
     </div>
     <div class="seg" role="group" aria-label="Режим календаря">
-      <button
-        class:active={mode === "month"}
-        aria-pressed={mode === "month"}
-        onclick={() => {
-          transferring = null;
-          mode = "month";
-        }}
-      >
-        Месяц
-      </button>
-      <button
-        class:active={mode === "year"}
-        aria-pressed={mode === "year"}
-        onclick={() => {
-          transferring = null;
-          mode = "year";
-        }}
-      >
-        Год
-      </button>
+      {#each MODES as m (m.key)}
+        <button
+          class:active={mode === m.key}
+          aria-pressed={mode === m.key}
+          onclick={() => setMode(m.key)}
+        >
+          {m.label}
+        </button>
+      {/each}
     </div>
   </header>
 
@@ -427,13 +548,18 @@
     </div>
   {:else}
     <section class="month-list" aria-busy={loading}>
-      {#each daysGrouped as [d, list]}
+      {#each displayGroups as [d, list]}
         <h3 class="day-head">{dayLabel(d)}</h3>
-        {#each list as task (task.id)}
+        {#if list.length === 0}
+          <p class="none-day">задач нет</p>
+        {:else}
+          {#each list as task (task.id)}
           <div
             class="task"
             class:transfer={task.source_id !== null}
             class:done={task.is_done}
+            class:highlight={highlighted.has(task.id)}
+            use:hoverPair={() => task.id}
           >
             <button
               class="task-main"
@@ -538,8 +664,9 @@
             </div>
           {/if}
         {/each}
+        {/if}
       {/each}
-      {#if !error && !loading && rows.length === 0}
+      {#if !error && !loading && rows.length === 0 && mode === "month"}
         <p class="none">В этом месяце задач нет</p>
       {/if}
     </section>
@@ -788,11 +915,40 @@
     padding: 6px 8px;
     border-radius: 8px;
     box-shadow: inset 0 0 0 1.5px var(--accent);
-    margin-bottom: 5px;
+    /* увеличенный отступ: пульсация рамки при подсветке не наезжает на соседей */
+    margin-bottom: 10px;
+  }
+
+  .none-day {
+    margin: 0 0 8px;
+    font-size: 11px;
+    color: var(--muted);
   }
 
   .task:hover {
     background: var(--hover);
+  }
+
+  /* подсветка связных задач (наведение): медленная пульсация рамки + тон */
+  .task.highlight {
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+    animation: task-pulse 1.8s ease-in-out infinite;
+  }
+
+  .task.transfer.highlight {
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+  }
+
+  @keyframes task-pulse {
+    0%,
+    100% {
+      box-shadow: inset 0 0 0 2px
+        color-mix(in srgb, var(--accent) 45%, transparent);
+    }
+    50% {
+      box-shadow: inset 0 0 0 3px var(--accent),
+        0 0 0 2.5px color-mix(in srgb, var(--accent) 45%, transparent);
+    }
   }
 
   .task.transfer {

@@ -6,26 +6,81 @@
   import {
     SETTING_CAPTURE_SHORTCUT,
     SETTING_NEW_TASK_SHORTCUT,
+    SETTING_CALENDAR_SHORTCUT,
     setSetting,
   } from "./lib/settings";
   import {
     DEFAULT_SHORTCUT,
     DEFAULT_NEW_TASK_SHORTCUT,
+    DEFAULT_CALENDAR_SHORTCUT,
     comboFromEvent,
     combosEqual,
     formatCombo,
     formatComboParts,
   } from "./lib/shortcut";
 
+  type Slot = "capture" | "newTask" | "calendar";
+
+  /** Порядок строк в UI. */
+  const SLOT_KEYS: Slot[] = ["capture", "newTask", "calendar"];
+
+  /** Описание слота шортката: команды Rust, ключ settings и дефолт. */
+  const SLOT_CFG: Record<
+    Slot,
+    {
+      label: string;
+      hint: string;
+      def: string;
+      get: string;
+      set: string;
+      registered: string;
+      setting: string;
+    }
+  > = {
+    capture: {
+      label: "Вызов окна задач",
+      hint: "Работает глобально, пока приложение запущено. Нужен хотя бы один модификатор (⌘, ⌃, ⌥) и клавиша.",
+      def: DEFAULT_SHORTCUT,
+      get: "get_shortcut",
+      set: "set_shortcut",
+      registered: "shortcut_registered",
+      setting: SETTING_CAPTURE_SHORTCUT,
+    },
+    newTask: {
+      label: "Новая задача",
+      hint: "Показывает окно и сразу активирует поле ввода новой задачи.",
+      def: DEFAULT_NEW_TASK_SHORTCUT,
+      get: "get_new_task_shortcut",
+      set: "set_new_task_shortcut",
+      registered: "new_task_shortcut_registered",
+      setting: SETTING_NEW_TASK_SHORTCUT,
+    },
+    calendar: {
+      label: "Календарь (месяц)",
+      hint: "Открывает окно календаря сразу в режиме просмотра месяца.",
+      def: DEFAULT_CALENDAR_SHORTCUT,
+      get: "get_calendar_shortcut",
+      set: "set_calendar_shortcut",
+      registered: "calendar_shortcut_registered",
+      setting: SETTING_CALENDAR_SHORTCUT,
+    },
+  };
+
   let db = $state<Awaited<ReturnType<typeof getDb>> | null>(null);
-  let shortcut = $state("");
-  let recording = $state(false);
-  let newTaskShortcut = $state("");
-  let recordingNewTask = $state(false);
+  let combos = $state<Record<Slot, string>>({
+    capture: "",
+    newTask: "",
+    calendar: "",
+  });
+  let registeredFlags = $state<Record<Slot, boolean>>({
+    capture: true,
+    newTask: true,
+    calendar: true,
+  });
+  // активен максимум один рекордер
+  let recording: Slot | null = $state(null);
   let status = $state("");
   let statusKind: "ok" | "err" | "warn" = $state("ok");
-  let captureRegistered = $state(true);
-  let newTaskRegistered = $state(true);
 
   function setStatus(kind: "ok" | "err" | "warn", text: string) {
     statusKind = kind;
@@ -42,14 +97,15 @@
     }
   }
 
-  async function apply(combo: string) {
-    recording = false;
+  async function applySlot(slot: Slot, combo: string) {
+    const cfg = SLOT_CFG[slot];
+    recording = null;
     status = "";
     try {
-      const applied = await invoke<string>("set_shortcut", { shortcut: combo });
-      shortcut = applied;
-      captureRegistered = true;
-      const warning = await persist(SETTING_CAPTURE_SHORTCUT, applied);
+      const applied = await invoke<string>(cfg.set, { shortcut: combo });
+      combos[slot] = applied;
+      registeredFlags[slot] = true;
+      const warning = await persist(cfg.setting, applied);
       if (warning) {
         setStatus("warn", warning);
       } else {
@@ -60,65 +116,23 @@
     }
   }
 
-  async function applyNewTask(combo: string) {
-    recordingNewTask = false;
-    status = "";
-    try {
-      const applied = await invoke<string>("set_new_task_shortcut", {
-        shortcut: combo,
-      });
-      newTaskShortcut = applied;
-      newTaskRegistered = true;
-      const warning = await persist(SETTING_NEW_TASK_SHORTCUT, applied);
-      if (warning) {
-        setStatus("warn", warning);
-      } else {
-        setStatus("ok", `Сохранено: ${formatCombo(applied)}`);
-      }
-    } catch (e) {
-      setStatus("err", String(e));
-    }
-  }
-
-  function toggleRecording() {
-    recordingNewTask = false;
-    recording = !recording;
-    status = "";
-  }
-
-  function toggleRecordingNewTask() {
-    recording = false;
-    recordingNewTask = !recordingNewTask;
+  function toggleRecording(slot: Slot) {
+    recording = recording === slot ? null : slot;
     status = "";
   }
 
   function onWindowKeydown(e: KeyboardEvent) {
-    // взаимоисключающие рекордеры: активен всегда только один
-    if (recording) {
+    if (recording !== null) {
       if (e.key === "Escape") {
         e.preventDefault();
-        recording = false;
+        recording = null;
         status = "";
         return;
       }
       const combo = comboFromEvent(e);
       if (combo) {
         e.preventDefault();
-        void apply(combo);
-      }
-      return;
-    }
-    if (recordingNewTask) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        recordingNewTask = false;
-        status = "";
-        return;
-      }
-      const combo = comboFromEvent(e);
-      if (combo) {
-        e.preventDefault();
-        void applyNewTask(combo);
+        void applySlot(recording, combo);
       }
       return;
     }
@@ -128,10 +142,11 @@
   onMount(() => {
     void (async () => {
       try {
-        shortcut = await invoke<string>("get_shortcut");
-        newTaskShortcut = await invoke<string>("get_new_task_shortcut");
-        captureRegistered = await invoke<boolean>("shortcut_registered");
-        newTaskRegistered = await invoke<boolean>("new_task_shortcut_registered");
+        for (const slot of Object.keys(SLOT_CFG) as Slot[]) {
+          const cfg = SLOT_CFG[slot];
+          combos[slot] = await invoke<string>(cfg.get);
+          registeredFlags[slot] = await invoke<boolean>(cfg.registered);
+        }
       } catch (e) {
         setStatus("err", `Не удалось прочитать комбинации: ${String(e)}`);
       }
@@ -152,78 +167,42 @@
   <section class="group">
     <h2>Горячие клавиши</h2>
 
-    <div class="row">
-      <div class="field">
-        <div class="label">Вызов окна задач</div>
-        <div class="hint">
-          Работает глобально, пока приложение запущено. Нужен хотя бы один
-          модификатор (⌘, ⌃, ⌥) и клавиша.
+    {#each SLOT_KEYS as slot (slot)}
+      {@const cfg = SLOT_CFG[slot]}
+      <div class="row">
+        <div class="field">
+          <div class="label">{cfg.label}</div>
+          <div class="hint">{cfg.hint}</div>
+          {#if !registeredFlags[slot]}
+            <div class="hint warn">
+              Комбинация не зарегистрирована (возможно, её заняла другая
+              программа) — задайте другую.
+            </div>
+          {/if}
         </div>
-        {#if !captureRegistered}
-          <div class="hint warn">
-            Комбинация не зарегистрирована (возможно, её заняла другая
-            программа) — задайте другую.
-          </div>
-        {/if}
-      </div>
-      <div class="control">
-        <button
-          class="combo"
-          class:recording
-          aria-pressed={recording}
-          onclick={toggleRecording}
-        >
-          {#if recording}
-            Нажмите комбинацию…
-          {:else}
-            {#each formatComboParts(shortcut) as part}<span class="key"
+        <div class="control">
+          <button
+            class="combo"
+            class:recording={recording === slot}
+            aria-pressed={recording === slot}
+            onclick={() => toggleRecording(slot)}
+          >
+            {#if recording === slot}
+              Нажмите комбинацию…
+            {:else}
+              {#each formatComboParts(combos[slot]) as part}<span class="key"
                 >{part}</span
               >{/each}
-          {/if}
-        </button>
-        {#if !recording && !combosEqual(shortcut, DEFAULT_SHORTCUT)}
-          <button class="ghost" onclick={() => apply(DEFAULT_SHORTCUT)}>
-            Сбросить
+            {/if}
           </button>
-        {/if}
-      </div>
-    </div>
-
-    <div class="row">
-      <div class="field">
-        <div class="label">Новая задача</div>
-        <div class="hint">
-          Показывает окно и сразу активирует поле ввода новой задачи.
+          {#if recording !== slot && !combosEqual(combos[slot], cfg.def)}
+            <button class="ghost" onclick={() => applySlot(slot, cfg.def)}>
+              Сбросить
+            </button>
+          {/if}
         </div>
-        {#if !newTaskRegistered}
-          <div class="hint warn">
-            Комбинация не зарегистрирована (возможно, её заняла другая
-            программа) — задайте другую.
-          </div>
-        {/if}
       </div>
-      <div class="control">
-        <button
-          class="combo"
-          class:recording={recordingNewTask}
-          aria-pressed={recordingNewTask}
-          onclick={toggleRecordingNewTask}
-        >
-          {#if recordingNewTask}
-            Нажмите комбинацию…
-          {:else}
-            {#each formatComboParts(newTaskShortcut) as part}<span class="key"
-                >{part}</span
-              >{/each}
-          {/if}
-        </button>
-        {#if !recordingNewTask && !combosEqual(newTaskShortcut, DEFAULT_NEW_TASK_SHORTCUT)}
-          <button class="ghost" onclick={() => applyNewTask(DEFAULT_NEW_TASK_SHORTCUT)}>
-            Сбросить
-          </button>
-        {/if}
-      </div>
-    </div>
+    {/each}
 
     <p
       class="status"

@@ -1,11 +1,14 @@
 import { describe, it, expect } from "vitest";
 import {
+  addDays,
   buildMonthCells,
   cap,
   dateStr,
   monthBounds,
   taskCountWord,
   todayStr,
+  weekDays,
+  weekStart,
   yearBounds,
 } from "./dates";
 
@@ -55,6 +58,63 @@ describe("taskCountWord", () => {
     expect(taskCountWord(21)).toBe("задача");
     expect(taskCountWord(22)).toBe("задачи");
     expect(taskCountWord(25)).toBe("задач");
+  });
+});
+
+describe("addDays", () => {
+  it("shifts forward and backward across month boundary", () => {
+    expect(addDays("2026-03-01", 1)).toBe("2026-03-02");
+    expect(addDays("2026-03-31", 1)).toBe("2026-04-01");
+    expect(addDays("2026-04-01", -1)).toBe("2026-03-31");
+    expect(addDays("2026-02-28", 7)).toBe("2026-03-07");
+  });
+
+  it("handles leap February", () => {
+    expect(addDays("2024-02-28", 1)).toBe("2024-02-29");
+    expect(addDays("2023-02-28", 1)).toBe("2023-03-01");
+  });
+});
+
+describe("weekStart", () => {
+  it("returns Monday of the same week", () => {
+    // 11 марта 2026 (ср) — понедельник недели 9 марта
+    expect(dateStr(weekStart("2026-03-11"))).toBe("2026-03-09");
+  });
+
+  it("maps Sunday to the previous Monday", () => {
+    // 15 марта 2026 — вс, понедельник 9 марта
+    expect(dateStr(weekStart("2026-03-15"))).toBe("2026-03-09");
+  });
+
+  it("keeps Monday as is", () => {
+    expect(dateStr(weekStart("2026-03-09"))).toBe("2026-03-09");
+  });
+
+  it("crosses month and year boundaries", () => {
+    // 1 января 2027 — пт, понедельник 28 декабря 2026
+    expect(dateStr(weekStart("2027-01-01"))).toBe("2026-12-28");
+  });
+});
+
+describe("weekDays", () => {
+  it("returns seven consecutive days starting Monday", () => {
+    const days = weekDays("2026-03-11");
+    expect(days).toHaveLength(7);
+    expect(days[0]).toBe("2026-03-09");
+    expect(days[6]).toBe("2026-03-15");
+  });
+
+  it("spans a month boundary", () => {
+    // 1 апреля 2026 — ср, неделя 30 марта – 5 апреля
+    expect(weekDays("2026-04-01")).toEqual([
+      "2026-03-30",
+      "2026-03-31",
+      "2026-04-01",
+      "2026-04-02",
+      "2026-04-03",
+      "2026-04-04",
+      "2026-04-05",
+    ]);
   });
 });
 

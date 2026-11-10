@@ -46,8 +46,11 @@ plus `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`.
 - Rust commands live in `src-tauri/src/lib.rs`:
   - windows: `open_calendar`, `open_settings`, `open_task_window` → `tauri::Result<()>`
   - shortcuts: `get_shortcut`, `set_shortcut`, `get_new_task_shortcut`,
-    `set_new_task_shortcut` → `Result<String, String>` (`Ok` = canonical combo,
-    `Err` = user-facing message)
+    `set_new_task_shortcut`, `get_calendar_shortcut`, `set_calendar_shortcut` →
+    `Result<String, String>` (`Ok` = canonical combo, `Err` = user-facing
+    message); `*_shortcut_registered` flags and `get_calendar_view`
+    (reads-and-resets the mode the calendar shortcut opens; consumed once at
+    calendar window mount, live switching comes via the `calendar-month` event)
   - backup: `prepare_backup(day)` → `Result<Option<String>, String>` (target
     path for today's backup; `None` if it already exists; the `VACUUM INTO`
     itself runs from the frontend), `prune_backups(keep)` → `Result<(), String>`

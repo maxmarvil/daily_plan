@@ -1,6 +1,6 @@
 [package]
 name = "daily-plan"
-version = "0.2.0"
+version = "0.3.0"
 description = "Daily Plan — quick capture of tasks for the day"
 edition = "2021"
 rust-version = "1.90"

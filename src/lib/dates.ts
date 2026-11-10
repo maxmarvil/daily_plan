@@ -38,6 +38,31 @@ export function yearBounds(year: number): [string, string] {
   return [`${year}-01-01`, `${year}-12-31`];
 }
 
+/** Дата, сдвинутая на n дней (n может быть отрицательным). */
+export function addDays(day: string, n: number): string {
+  const d = parse(day);
+  d.setDate(d.getDate() + n);
+  return dateStr(d);
+}
+
+/** Понедельник недели, содержащей дату. */
+export function weekStart(day: string): Date {
+  const d = parse(day);
+  const offset = (d.getDay() + 6) % 7;
+  d.setDate(d.getDate() - offset);
+  return d;
+}
+
+/** Семь дат недели (пн–вс), содержащей cursorDay. */
+export function weekDays(cursorDay: string): string[] {
+  const start = weekStart(cursorDay);
+  return Array.from({ length: 7 }, (_, i) =>
+    dateStr(
+      new Date(start.getFullYear(), start.getMonth(), start.getDate() + i),
+    ),
+  );
+}
+
 export function cap(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }

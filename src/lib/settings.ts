@@ -2,6 +2,7 @@ import type Database from "@tauri-apps/plugin-sql";
 
 export const SETTING_CAPTURE_SHORTCUT = "capture_shortcut";
 export const SETTING_NEW_TASK_SHORTCUT = "new_task_shortcut";
+export const SETTING_CALENDAR_SHORTCUT = "calendar_shortcut";
 
 /** Читает значение из таблицы settings; null, если ключа нет. */
 export async function getSetting(

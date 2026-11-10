@@ -1,5 +1,6 @@
 export const DEFAULT_SHORTCUT = "CmdOrCtrl+Shift+D";
 export const DEFAULT_NEW_TASK_SHORTCUT = "CmdOrCtrl+Shift+N";
+export const DEFAULT_CALENDAR_SHORTCUT = "CmdOrCtrl+Alt+K";
 
 /** Отображение канонических модификаторов. */
 const MOD_SYMBOLS: Record<string, string> = {
