@@ -36,13 +36,17 @@ This file collects concrete design decisions and UI fixes applied to Daily Plan.
 
 ### Year view grid
 
-- Layout: **3 columns × 4 rows** (was 4 × 3).
-- CSS: `.year-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }`.
+- Layout: **3 columns × 12 rows** spanning **current year ± 1 year** (36 months total, 3 visible rows of 3 months on screen at default `720×760` window height).
+- In `"year"` mode the `.nav` header omits the single-year `‹ 2026 ›` stepper and keeps only the `"Сегодня"` button, which scrolls the current month's row back into the **2nd (middle) visible row**.
+- Month titles include the year separated by `/`: e.g. `Март/2026` (`monthYearLabel`); the current month's title is accented (`--accent`).
+- Years are visually separated at the Jan–Mar row of each new year via `.month.year-start` top border (`border-top: 1px solid color-mix(in srgb, var(--muted) 35%, transparent)`).
+- `buildMonthCells` pads every month to 42 cells (6 week rows) so all month rows have uniform height and 3 rows fit cleanly inside `.year-scroll`.
+- CSS: `.year-grid { grid-template-columns: repeat(3, minmax(219px, 1fr)); }`.
 - Размеры шрифтов — `clamp()` c `vw` (`font-size: clamp(12px, 2.2vw, 20px)` у номера дня и т.п.). **Container queries убраны** (`container-type`/`cqi`): WebKit теряет grid `gap` после увеличения + повторного сужения окна, если в поддереве есть containment. Зазоры сделаны структурно — `padding` у месяца и `margin: 1px` у ячеек дня.
 - **Day numbers enlarged**: `.cell { font-size: clamp(12px, 2.2vw, 20px) }` (было 8–13 px).
   У кнопки-ячейки сброшен нативный `padding` — иначе её `min-content` шире трека и
   последняя колонка наезжает на соседний месяц.
-- **Gaps**: между номерами дней 2 px (margin 1 px у ячейки, не grid gap); между месяцами 29 px по вертикали и 31 px по горизонтали (padding 14.5/15.5 px), чтобы блоки месяцев визуально не сливались; outer padding 8/12/14 px.
+- **Gaps**: между номерами дней 2 px (margin 1 px у ячейки, не grid gap); между месяцами 24 px по вертикали и 31 px по горизонтали (padding 12/15.5 px), чтобы блоки месяцев визуально не сливались; outer padding 8/12/14 px.
 - **Minimum year width**: `minmax(219px, 1fr)` per month (188 px content + 31 px padding) and
   `min-width: 657px` (219 × 3); `.year-scroll` uses `overflow: auto`, so when the window gets
   narrower a horizontal scrollbar appears instead of month tiles overlapping.

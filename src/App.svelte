@@ -5,9 +5,12 @@
   import { emit, listen } from "@tauri-apps/api/event";
   import { getDb } from "./lib/db";
   import {
+    formatNotificationText,
     insertTask,
     loadDayTasks,
+    loadDueNotifications,
     setTaskDone,
+    setTaskNotifyTime,
     updateTaskText,
     type TaskRow,
   } from "./lib/tasks";
@@ -18,7 +21,7 @@
     getSetting,
   } from "./lib/settings";
   import { combosEqual } from "./lib/shortcut";
-  import { shortDayLabel, todayStr } from "./lib/dates";
+  import { dateStr, pad, shortDayLabel, todayStr } from "./lib/dates";
 
   let db = $state<Awaited<ReturnType<typeof getDb>> | null>(null);
   let tasks: TaskRow[] = $state([]);
@@ -28,6 +31,17 @@
   let draft = $state("");
   let editing: { id: number; text: string } | null = $state(null);
   let addEditor: HTMLTextAreaElement | null = $state(null);
+
+  let timeEditingTask: TaskRow | null = $state(null);
+  let timeDraft: string = $state("");
+
+  let lastCheckedSlot: string | null = null;
+  let lastTickAt = Date.now();
+  const notifiedSlots = new Set<string>();
+
+  function nowTimeStr(d = new Date()): string {
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
 
   let saving = $state(false);
   let pendingDone: Set<number> = $state(new Set());
@@ -94,6 +108,8 @@
     day = today;
     adding = false;
     editing = null;
+    timeEditingTask = null;
+    timeDraft = "";
     draft = "";
     return true;
   }
@@ -129,6 +145,7 @@
       openTaskWindow(task);
       return;
     }
+    cancelTimeEdit();
     editing = { id: task.id, text: task.text };
   }
 
@@ -170,6 +187,76 @@
     void invoke("open_task_window", { taskId: task.source_id ?? task.id });
   }
 
+  function startTimeEdit(task: TaskRow) {
+    if (timeEditingTask?.id === task.id) {
+      cancelTimeEdit();
+      return;
+    }
+    timeEditingTask = task;
+    timeDraft = task.notify_time ?? "09:00";
+  }
+
+  function cancelTimeEdit() {
+    timeEditingTask = null;
+    timeDraft = "";
+  }
+
+  async function saveTaskTime(task: TaskRow, value: string | null) {
+    if (!db) return;
+    const normalized = value === null ? null : value.trim() || null;
+    try {
+      await setTaskNotifyTime(db, task.id, normalized);
+      cancelTimeEdit();
+      await refresh();
+      await emit("tasks-changed");
+    } catch (e) {
+      error = `Не удалось сохранить время: ${String(e)}`;
+    }
+  }
+
+  function onTimeInputKeydown(e: KeyboardEvent, task: TaskRow) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      void saveTaskTime(task, timeDraft);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelTimeEdit();
+    }
+  }
+
+  async function checkDueNotifications() {
+    const now = new Date();
+    const nowMs = now.getTime();
+    const elapsed = nowMs - lastTickAt;
+    lastTickAt = nowMs;
+
+    const today = dateStr(now);
+    const hhmm = nowTimeStr(now);
+    const slot = `${today} ${hhmm}`;
+
+    if (slot === lastCheckedSlot) return;
+    const prevSlot = lastCheckedSlot;
+    lastCheckedSlot = slot;
+
+    if (!db || prevSlot === null || elapsed > 75_000) return;
+
+    try {
+      const dueList = await loadDueNotifications(db, today, hhmm);
+      for (const due of dueList) {
+        const key = `${due.id}@${due.day}@${due.notify_time}`;
+        if (notifiedSlots.has(key)) continue;
+        notifiedSlots.add(key);
+        await invoke("send_task_notification", {
+          text: formatNotificationText(due.text, 200),
+        });
+      }
+    } catch (e) {
+      console.error("Не удалось отправить уведомление:", e);
+    }
+  }
+
   function onInputKeydown(e: KeyboardEvent, commit: () => void) {
     // Enter — зафиксировать, Shift+Enter — перевод строки
     if (e.key === "Enter" && !e.shiftKey) {
@@ -180,7 +267,9 @@
 
   function onWindowKeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
-      if (adding || editing) {
+      if (timeEditingTask) {
+        cancelTimeEdit();
+      } else if (adding || editing) {
         adding = false;
         editing = null;
         draft = "";
@@ -250,6 +339,9 @@
 
   onMount(() => {
     let disposed = false;
+    const initialNow = new Date();
+    lastCheckedSlot = `${dateStr(initialNow)} ${nowTimeStr(initialNow)}`;
+    lastTickAt = initialNow.getTime();
 
     getDb()
       .then(async (loaded) => {
@@ -273,6 +365,7 @@
         await saveEdit();
       }
       if (!editing) {
+        cancelTimeEdit();
         adding = true;
         await tick();
         addEditor?.focus();
@@ -288,10 +381,11 @@
       if (!disposed) void refresh();
     });
 
-    // смена полуночи: если день изменился, переключаемся на новый
+    // смена полуночи и проверка наступивших уведомлений раз в 10 секунд
     const timer = setInterval(() => {
       if (syncDay()) void refresh();
-    }, 30_000);
+      void checkDueNotifications();
+    }, 10_000);
 
     return () => {
       disposed = true;
@@ -407,6 +501,22 @@
           <span class="actions">
             <button
               class="iconbtn"
+              class:lit={task.notify_time !== null}
+              title={task.notify_time
+                ? `Уведомление в ${task.notify_time}`
+                : "Задать время уведомления"}
+              aria-label={task.notify_time
+                ? `Уведомление в ${task.notify_time}`
+                : "Задать время уведомления"}
+              onclick={(e) => {
+                e.stopPropagation();
+                startTimeEdit(task);
+              }}
+            >
+              {#if task.notify_time}🕒&thinsp;<span class="count">{task.notify_time}</span>{:else}🕒{/if}
+            </button>
+            <button
+              class="iconbtn"
               class:lit={task.comments > 0}
               title="Комментарии ({task.comments})"
               aria-label="Комментарии: {task.comments}"
@@ -433,6 +543,35 @@
             </button>
           </span>
         </div>
+
+        {#if timeEditingTask?.id === task.id}
+          <div class="picker time-picker">
+            <span class="picker-label">Время уведомления:</span>
+            <input
+              class="time-input"
+              type="time"
+              step="60"
+              aria-label="Время уведомления"
+              bind:value={timeDraft}
+              onkeydown={(e) => onTimeInputKeydown(e, task)}
+            />
+            <button
+              class="chip"
+              onclick={() => void saveTaskTime(task, timeDraft)}
+            >Сохранить</button>
+            {#if task.notify_time}
+              <button
+                class="chip"
+                onclick={() => void saveTaskTime(task, null)}
+              >Сбросить</button>
+            {/if}
+            <button
+              class="chip cancel"
+              aria-label="Отменить выбор времени"
+              onclick={cancelTimeEdit}
+            >✕</button>
+          </div>
+        {/if}
       {/if}
     {/each}
 
@@ -658,6 +797,61 @@
 
   .count {
     font-variant-numeric: tabular-nums;
+  }
+
+  .picker {
+    padding: 4px 8px 10px;
+  }
+
+  .picker.time-picker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .picker-label {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .time-input {
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent);
+    border-radius: 6px;
+    background: var(--editor-bg);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chip {
+    min-width: 24px;
+    height: 24px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 6px;
+    background: var(--hover);
+    color: var(--ink);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .chip:hover {
+    outline: 1.5px solid var(--accent);
+    outline-offset: -1.5px;
+  }
+
+  .chip.cancel {
+    color: var(--muted);
+  }
+
+  .time-input:focus-visible,
+  .chip:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .done-btn {

@@ -8,15 +8,9 @@
     insertComment,
     loadComments,
     loadRawTask,
+    type RawTask,
   } from "./lib/tasks";
 
-  type RawTask = {
-    id: number;
-    day: string;
-    text: string;
-    source_id: number | null;
-    is_done: number;
-  };
   type Comment = { id: number; text: string; created_at: string };
 
   const label = getCurrentWindow().label;

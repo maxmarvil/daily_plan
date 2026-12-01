@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen } from "@tauri-apps/api/event";
@@ -13,12 +13,13 @@
     dateStr,
     dayLabel,
     monthBounds,
+    monthYearLabel,
     shortDayLabel,
     taskCountWord,
     todayStr,
     weekDays,
     weekStart,
-    yearBounds,
+    yearRangeBounds,
   } from "./lib/dates";
   import {
     insertTransfer,
@@ -26,6 +27,7 @@
     loadRangeCounts,
     loadTransferredDays,
     setTaskDone,
+    setTaskNotifyTime,
     type TaskRow,
   } from "./lib/tasks";
 
@@ -40,6 +42,8 @@
 
   let db = $state<Awaited<ReturnType<typeof getDb>> | null>(null);
   let mode: Mode = $state("year");
+  let baseYear: number = $state(new Date().getFullYear());
+  let todayMonth: number = $state(new Date().getMonth());
   let year: number = $state(new Date().getFullYear());
   let month: number = $state(new Date().getMonth());
   // курсор режимов «день»/«неделя»
@@ -49,11 +53,16 @@
   let loading = $state(false);
   let error = $state("");
 
+  let yearScrollEl: HTMLElement | null = $state(null);
+
   let transferring: TaskRow | null = $state(null);
   let pickYear: number = $state(new Date().getFullYear());
   let pickMonth: number = $state(new Date().getMonth());
   let pickCounts: Record<string, number> = $state({});
   let transferredDays: Set<string> = $state(new Set());
+
+  let timeEditingTask: TaskRow | null = $state(null);
+  let timeDraft: string = $state("");
 
   let pendingDone: Set<number> = $state(new Set());
 
@@ -83,12 +92,37 @@
     return `${fmt(start, { day: "numeric", month: "long" })} – ${fmt(end, { day: "numeric", month: "long", year: "numeric" })}`;
   }
 
-  const monthsGrid = $derived(
-    Array.from({ length: 12 }, (_, m) => ({
-      m,
-      cells: buildMonthCells(year, m),
-    })),
-  );
+  const monthsGrid = $derived.by(() => {
+    const minYear = baseYear - 1;
+    const years = [minYear, baseYear, baseYear + 1];
+    return years.flatMap((y) =>
+      Array.from({ length: 12 }, (_, m) => ({
+        y,
+        m,
+        yearStart: y > minYear && m < 3,
+        isCurrentMonth: y === baseYear && m === todayMonth,
+        cells: buildMonthCells(y, m),
+      })),
+    );
+  });
+
+  async function scrollToCurrentMonth() {
+    await tick();
+    requestAnimationFrame(() => {
+      const container = yearScrollEl;
+      if (!container) return;
+      const currentEl = container.querySelector<HTMLElement>(
+        '[data-current-month="true"]',
+      );
+      if (!currentEl) return;
+      // Помещаем строку с текущим месяцем во 2-й (средний из 3) ряд области просмотра
+      const top =
+        currentEl.offsetParent === container
+          ? currentEl.offsetTop
+          : currentEl.offsetTop - container.offsetTop;
+      container.scrollTop = Math.max(0, top - currentEl.offsetHeight);
+    });
+  }
 
   /** Группы «день → задачи» для списочных режимов: неделя показывает все 7
    * дней (включая пустые), день — один, месяц — только дни с задачами. */
@@ -147,13 +181,13 @@
 
   async function loadYear() {
     if (!db) return;
-    const myYear = year;
+    const myBaseYear = baseYear;
     const ticket = ++loadTicket;
     loading = true;
     try {
-      const [from, to] = yearBounds(myYear);
+      const [from, to] = yearRangeBounds(myBaseYear);
       const next = await loadRangeCounts(db, from, to);
-      if (ticket !== loadTicket || mode !== "year" || year !== myYear) return;
+      if (ticket !== loadTicket || mode !== "year" || baseYear !== myBaseYear) return;
       counts = next;
       error = "";
     } catch (e) {
@@ -211,6 +245,13 @@
   }
 
   function refreshData() {
+    const now = new Date();
+    const nextYear = now.getFullYear();
+    const nextMonth = now.getMonth();
+    const rolledOver = nextYear !== baseYear || nextMonth !== todayMonth;
+    baseYear = nextYear;
+    todayMonth = nextMonth;
+    if (mode === "year" && rolledOver) void scrollToCurrentMonth();
     if (!db) return;
     if (mode === "year") void loadYear();
     else void loadList();
@@ -253,6 +294,7 @@
 
   function step(dir: number) {
     transferring = null;
+    cancelTimeEdit();
     if (mode === "year") {
       year += dir;
     } else if (mode === "month") {
@@ -266,14 +308,19 @@
 
   function goToday() {
     transferring = null;
+    cancelTimeEdit();
     const d = new Date();
+    baseYear = d.getFullYear();
+    todayMonth = d.getMonth();
     year = d.getFullYear();
     month = d.getMonth();
     cursorDay = todayStr();
+    if (mode === "year") void scrollToCurrentMonth();
   }
 
   function setMode(m: Mode) {
     transferring = null;
+    cancelTimeEdit();
     // при входе в день/неделю из года/месяца курсор — в просматриваемый месяц
     if ((m === "week" || m === "day") && mode !== "week" && mode !== "day") {
       const now = new Date();
@@ -283,11 +330,18 @@
           : dateStr(new Date(year, month, 1));
     }
     mode = m;
+    if (m === "year") {
+      const now = new Date();
+      baseYear = now.getFullYear();
+      todayMonth = now.getMonth();
+      void scrollToCurrentMonth();
+    }
   }
 
   function openDay(day: string) {
     const [y, m] = day.split("-").map(Number);
     transferring = null;
+    cancelTimeEdit();
     year = y;
     month = m - 1;
     mode = "month";
@@ -322,9 +376,50 @@
       transferring = null;
       return;
     }
+    cancelTimeEdit();
     transferring = task;
     pickYear = year;
     pickMonth = month;
+  }
+
+  function startTimeEdit(task: TaskRow) {
+    if (timeEditingTask?.id === task.id) {
+      cancelTimeEdit();
+      return;
+    }
+    transferring = null;
+    timeEditingTask = task;
+    timeDraft = task.notify_time ?? "09:00";
+  }
+
+  function cancelTimeEdit() {
+    timeEditingTask = null;
+    timeDraft = "";
+  }
+
+  async function saveTaskTime(task: TaskRow, value: string | null) {
+    if (!db) return;
+    const normalized = value === null ? null : value.trim() || null;
+    try {
+      await setTaskNotifyTime(db, task.id, normalized);
+      cancelTimeEdit();
+      refreshData();
+      await emit("tasks-changed");
+    } catch (e) {
+      error = `Не удалось сохранить время: ${String(e)}`;
+    }
+  }
+
+  function onTimeInputKeydown(e: KeyboardEvent, task: TaskRow) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      void saveTaskTime(task, timeDraft);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelTimeEdit();
+    }
   }
 
   function shiftPickMonth(dir: number) {
@@ -412,6 +507,10 @@
 
   function onWindowKeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
+      if (timeEditingTask) {
+        cancelTimeEdit();
+        return;
+      }
       if (transferring) {
         transferring = null;
         return;
@@ -423,6 +522,8 @@
 
   onMount(() => {
     let disposed = false;
+
+    if (mode === "year") void scrollToCurrentMonth();
 
     getDb()
       .then((loaded) => {
@@ -442,6 +543,7 @@
     const unlistenCalendarMonth = listen("calendar-month", () => {
       if (disposed) return;
       transferring = null;
+      cancelTimeEdit();
       mode = "month";
     });
     void (async () => {
@@ -485,9 +587,11 @@
 <main class="calendar">
   <header class="head">
     <div class="nav">
-      <button class="navbtn" onclick={() => step(-1)} aria-label="Назад">‹</button>
-      <div class="period">{title}</div>
-      <button class="navbtn" onclick={() => step(1)} aria-label="Вперёд">›</button>
+      {#if mode !== "year"}
+        <button class="navbtn" onclick={() => step(-1)} aria-label="Назад">‹</button>
+        <div class="period">{title}</div>
+        <button class="navbtn" onclick={() => step(1)} aria-label="Вперёд">›</button>
+      {/if}
       <button class="today" onclick={goToday}>Сегодня</button>
     </div>
     <div class="seg" role="group" aria-label="Режим календаря">
@@ -508,16 +612,21 @@
   {/if}
 
   {#if mode === "year"}
-    <div class="year-scroll">
+    <div class="year-scroll" bind:this={yearScrollEl} onscroll={hideTooltip}>
       <section class="year-grid" aria-busy={loading}>
-      {#each monthsGrid as { m, cells }}
-        <div class="month">
+      {#each monthsGrid as { y, m, yearStart, isCurrentMonth, cells } (`${y}-${m}`)}
+        <div
+          class="month"
+          class:year-start={yearStart}
+          class:current-month={isCurrentMonth}
+          data-current-month={isCurrentMonth ? "true" : undefined}
+        >
           <button
             class="month-name"
             onclick={() =>
-              openDay(`${year}-${String(m + 1).padStart(2, "0")}-01`)}
+              openDay(`${y}-${String(m + 1).padStart(2, "0")}-01`)}
           >
-            {cap(MONTHS_RU[m])}
+            {monthYearLabel(y, m)}
           </button>
           <div class="wd" aria-hidden="true">
             {#each WEEKDAYS as w}<span>{w}</span>{/each}
@@ -600,6 +709,20 @@
               >{task.is_done ? "↩" : "✓"}</button>
               <button
                 class="iconbtn"
+                class:lit={task.notify_time !== null}
+                title={task.notify_time
+                  ? `Уведомление в ${task.notify_time}`
+                  : "Задать время уведомления"}
+                aria-label={task.notify_time
+                  ? `Уведомление в ${task.notify_time}`
+                  : "Задать время уведомления"}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  startTimeEdit(task);
+                }}
+              >{#if task.notify_time}🕒&thinsp;<span class="count">{task.notify_time}</span>{:else}🕒{/if}</button>
+              <button
+                class="iconbtn"
                 class:lit={task.comments > 0}
                 title="Комментарии ({task.comments})"
                 aria-label="Комментарии: {task.comments}"
@@ -621,6 +744,35 @@
               {/if}
             </span>
           </div>
+
+          {#if timeEditingTask?.id === task.id}
+            <div class="picker time-picker">
+              <span class="picker-label">Время уведомления:</span>
+              <input
+                class="time-input"
+                type="time"
+                step="60"
+                aria-label="Время уведомления"
+                bind:value={timeDraft}
+                onkeydown={(e) => onTimeInputKeydown(e, task)}
+              />
+              <button
+                class="chip"
+                onclick={() => void saveTaskTime(task, timeDraft)}
+              >Сохранить</button>
+              {#if task.notify_time}
+                <button
+                  class="chip"
+                  onclick={() => void saveTaskTime(task, null)}
+                >Сбросить</button>
+              {/if}
+              <button
+                class="chip cancel"
+                aria-label="Отменить выбор времени"
+                onclick={cancelTimeEdit}
+              >✕</button>
+            </div>
+          {/if}
 
           {#if transferring?.id === task.id}
             <div class="picker">
@@ -784,6 +936,7 @@
   }
 
   .year-scroll {
+    position: relative;
     flex: 1;
     min-height: 0;
     overflow: auto;
@@ -818,9 +971,20 @@
   }
 
   .month {
-    /* зазор между месяцами: 31px по горизонтали и 29px по вертикали
-       (половина — с каждой стороны); не зависит от grid gap */
-    padding: 14.5px 15.5px;
+    /* зазор между месяцами: 31px по горизонтали и 24px по вертикали
+       (половина — с каждой стороны); не зависит от grid gap.
+       При высоте окна 760px ровно 3 ряда месяцев (по 6 строк недель)
+       помещаются в область просмотра .year-scroll. */
+    box-sizing: border-box;
+    padding: 12px 15.5px;
+  }
+
+  .month.year-start {
+    border-top: 1px solid color-mix(in srgb, var(--muted) 35%, transparent);
+  }
+
+  .month.current-month .month-name {
+    color: var(--accent);
   }
 
   .month-name {
@@ -1085,6 +1249,38 @@
 
   .picker {
     padding: 6px 8px 10px;
+  }
+
+  .picker.time-picker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .time-picker .chip {
+    padding: 0 8px;
+  }
+
+  .time-picker .chip.cancel {
+    margin-top: 0;
+  }
+
+  .time-input {
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent);
+    border-radius: 6px;
+    background: var(--editor-bg);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .time-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .picker-head {

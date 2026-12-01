@@ -38,6 +38,16 @@ export function yearBounds(year: number): [string, string] {
   return [`${year}-01-01`, `${year}-12-31`];
 }
 
+/** Диапазон дат для сетки года: текущий год ± span лет (по умолчанию 3 года). */
+export function yearRangeBounds(baseYear: number, span = 1): [string, string] {
+  return [`${baseYear - span}-01-01`, `${baseYear + span}-12-31`];
+}
+
+/** Заголовок месяца в сетке года: «Март/2026». */
+export function monthYearLabel(year: number, month: number): string {
+  return `${cap(MONTHS_RU[month])}/${year}`;
+}
+
 /** Дата, сдвинутая на n дней (n может быть отрицательным). */
 export function addDays(day: string, n: number): string {
   const d = parse(day);
@@ -100,12 +110,14 @@ export function taskCountWord(n: number): string {
 
 /**
  * Ячейки месяца для календаря: null-заглушки до первого дня (неделя с пн),
- * затем даты в формате 'YYYY-MM-DD'.
+ * затем даты в формате 'YYYY-MM-DD', дополненные null до 42 ячеек (6 строк),
+ * чтобы все месяцы в сетке имели одинаковую высоту.
  */
 export function buildMonthCells(year: number, month: number): (string | null)[] {
   const offset = (new Date(year, month, 1).getDay() + 6) % 7;
   const total = new Date(year, month + 1, 0).getDate();
   const cells: (string | null)[] = Array<string | null>(offset).fill(null);
   for (let d = 1; d <= total; d++) cells.push(dateStr(new Date(year, month, d)));
+  while (cells.length < 42) cells.push(null);
   return cells;
 }

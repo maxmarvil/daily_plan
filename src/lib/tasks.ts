@@ -1,5 +1,7 @@
 import type Database from "@tauri-apps/plugin-sql";
 
+export type SqlExecutor = Pick<Database, "select" | "execute">;
+
 /** Строка задачи для списков (capture/месяц). Перенос отдаёт предпросмотр оригинала. */
 export type TaskRow = {
   id: number;
@@ -8,6 +10,8 @@ export type TaskRow = {
   text: string;
   /** Для переноса — done оригинала; для обычной задачи — её собственный. */
   is_done: number;
+  /** Время напоминания задачи в формате ЧЧ:ММ (привязано к конкретной записи дня). */
+  notify_time: string | null;
   source_id: number | null;
   /** День оригинала (только у переноса). */
   source_day: string | null;
@@ -17,6 +21,15 @@ export type TaskRow = {
   comments: number;
   /** Число переносов этой (оригинальной) задачи. */
   transfers: number;
+};
+
+export type RawTask = {
+  id: number;
+  day: string;
+  text: string;
+  source_id: number | null;
+  is_done: number;
+  notify_time: string | null;
 };
 
 /** Длина предпросмотра переноса (CONCEPT: первые ~40 символов). */
@@ -29,6 +42,7 @@ const TASK_COLUMNS = `
   t.id,
   t.day,
   t.position,
+  t.notify_time,
   t.source_id,
   s.day AS source_day,
   COALESCE(s.is_done, t.is_done) AS is_done,
@@ -113,10 +127,11 @@ export async function loadTransferredDays(
 export async function loadRawTask(
   db: Database,
   id: number,
-): Promise<{ id: number; day: string; text: string; source_id: number | null; is_done: number } | null> {
-  const rows = await db.select<
-    { id: number; day: string; text: string; source_id: number | null; is_done: number }[]
-  >(`SELECT id, day, text, source_id, is_done FROM tasks WHERE id = $1`, [id]);
+): Promise<RawTask | null> {
+  const rows = await db.select<RawTask[]>(
+    `SELECT id, day, text, source_id, is_done, notify_time FROM tasks WHERE id = $1`,
+    [id],
+  );
   return rows[0] ?? null;
 }
 
@@ -250,3 +265,48 @@ export async function insertComment(
     [taskId, text, new Date().toISOString()],
   );
 }
+
+/** Задаёт или сбрасывает время уведомления задачи в формате ЧЧ:ММ. */
+export async function setTaskNotifyTime(
+  db: SqlExecutor,
+  taskId: number,
+  notifyTime: string | null,
+): Promise<void> {
+  if (notifyTime !== null && !/^([01]\d|2[0-3]):[0-5]\d$/.test(notifyTime)) {
+    throw new Error("Некорректный формат времени (ЧЧ:ММ)");
+  }
+  await db.execute(
+    `UPDATE tasks SET notify_time = $1, updated_at = datetime('now') WHERE id = $2`,
+    [notifyTime, taskId],
+  );
+}
+
+/** Невыполненные задачи дня с точным совпадением времени уведомления. */
+export async function loadDueNotifications(
+  db: SqlExecutor,
+  day: string,
+  time: string,
+): Promise<
+  Array<{ id: number; day: string; notify_time: string; text: string }>
+> {
+  return db.select(
+    `SELECT t.id, t.day, t.notify_time, COALESCE(s.text, t.text) AS text
+       FROM tasks t
+       LEFT JOIN tasks s ON s.id = t.source_id
+      WHERE t.day = $1
+        AND t.notify_time = $2
+        AND COALESCE(s.is_done, t.is_done) = 0
+      ORDER BY t.position`,
+    [day, time],
+  );
+}
+
+/** Однострочный текст для системного уведомления (не длиннее maxChars символов). */
+export function formatNotificationText(text: string, maxChars = 200): string {
+  const trimmed = text.replace(/\r\n|\r|\n/g, " ").trim();
+  const chars = [...trimmed];
+  if (chars.length <= maxChars) return trimmed;
+  if (maxChars <= 1) return "…".slice(0, Math.max(0, maxChars));
+  return `${chars.slice(0, maxChars - 1).join("")}…`;
+}
+

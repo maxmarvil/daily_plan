@@ -203,6 +203,11 @@ const MIGRATIONS: &[MigrationDef] = &[
         "data_integrity",
         include_str!("../migrations/0008_data_integrity.up.sql"),
     ),
+    (
+        9,
+        "add_task_notify_time",
+        include_str!("../migrations/0009_add_task_notify_time.up.sql"),
+    ),
 ];
 
 fn migrations() -> Vec<Migration> {
@@ -592,6 +597,45 @@ fn prune_backups(app: AppHandle, keep: Option<u32>) -> Result<(), String> {
     Ok(())
 }
 
+/// Готовит текст системного уведомления: переводы строк заменяются пробелом,
+/// края обрезаются, длина не более 200 символов Unicode (199 + «…»).
+fn format_notification_body(text: &str) -> String {
+    let normalized = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() > 200 {
+        let mut s: String = trimmed.chars().take(199).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Показывает системное уведомление macOS с текстом задачи.
+#[tauri::command]
+fn send_task_notification(text: String) -> Result<(), String> {
+    let body = format_notification_body(&text);
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                "Daily Plan",
+                &body,
+            ])
+            .output()
+            .map_err(|e| format!("Не удалось отправить уведомление: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("osascript завершился с ошибкой: {}", stderr.trim()));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = body;
+    Ok(())
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let new_task = MenuItem::with_id(app, "new-task", "Новая задача", true, None::<&str>)?;
     let calendar = MenuItem::with_id(app, "calendar", "Календарь", true, None::<&str>)?;
@@ -807,7 +851,8 @@ pub fn run() {
             new_task_shortcut_registered,
             calendar_shortcut_registered,
             prepare_backup,
-            prune_backups
+            prune_backups,
+            send_task_notification
         ])
         .run(tauri::generate_context!())
     {
@@ -872,5 +917,19 @@ mod tests {
         assert!(!is_valid_day("../../etc/passwd"));
         assert!(!is_valid_day("2026-11-3"));
         assert!(!is_valid_day(""));
+    }
+
+    #[test]
+    fn format_notification_body_normalizes_and_truncates() {
+        assert_eq!(
+            format_notification_body("  первая строка\r\nвторая\nтретья\rчетвёртая  "),
+            "первая строка вторая третья четвёртая"
+        );
+        let exact_200 = "я".repeat(200);
+        assert_eq!(format_notification_body(&exact_200), exact_200);
+        let over_200 = "я".repeat(205);
+        let truncated = format_notification_body(&over_200);
+        assert_eq!(truncated.chars().count(), 200);
+        assert!(truncated.ends_with('…'));
     }
 }

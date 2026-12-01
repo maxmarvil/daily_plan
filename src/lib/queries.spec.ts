@@ -1,16 +1,19 @@
 import { describe, expect, it } from "vitest";
 import type Database from "@tauri-apps/plugin-sql";
 import {
+  formatNotificationText,
   insertComment,
   insertTask,
   insertTransfer,
   loadComments,
   loadDayTasks,
+  loadDueNotifications,
   loadMonthTasks,
   loadRangeCounts,
   loadRawTask,
   loadTransferredDays,
   setTaskDone,
+  setTaskNotifyTime,
   updateTaskText,
 } from "./tasks";
 import { getSetting, setSetting } from "./settings";
@@ -63,6 +66,11 @@ const QUERIES: [string, (db: Database) => Promise<unknown>][] = [
   ],
   ["insertTransfer", (db) => insertTransfer(db, "2026-11-08", 7)],
   ["insertComment", (db) => insertComment(db, 7, "коммент")],
+  ["setTaskNotifyTime", (db) => setTaskNotifyTime(db, 7, "14:30")],
+  [
+    "loadDueNotifications",
+    (db) => loadDueNotifications(db, "2026-11-07", "14:30"),
+  ],
   ["getSetting", (db) => getSetting(db, "capture_shortcut")],
   ["setSetting", (db) => setSetting(db, "capture_shortcut", "Command+Shift+D")],
 ];
@@ -155,3 +163,48 @@ describe("settings", () => {
     expect(values).toEqual(["capture_shortcut", "Command+Alt+K", "Command+Alt+K"]);
   });
 });
+
+describe("уведомления по времени", () => {
+  it("setTaskNotifyTime сохраняет валидное время ЧЧ:ММ и сбрасывает в null", async () => {
+    const { db, calls } = fakeDb([]);
+    await setTaskNotifyTime(db, 7, "09:05");
+    await setTaskNotifyTime(db, 7, null);
+    expect(calls[0].query).toContain("UPDATE tasks SET notify_time = $1");
+    expect(calls[0].values).toEqual(["09:05", 7]);
+    expect(calls[1].values).toEqual([null, 7]);
+  });
+
+  it("setTaskNotifyTime отвергает некорректный формат времени", async () => {
+    const { db, calls } = fakeDb([]);
+    await expect(setTaskNotifyTime(db, 7, "24:00")).rejects.toThrow(
+      "Некорректный формат времени (ЧЧ:ММ)",
+    );
+    await expect(setTaskNotifyTime(db, 7, "9:05")).rejects.toThrow(
+      "Некорректный формат времени (ЧЧ:ММ)",
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it("loadDueNotifications фильтрует по дню, времени и невыполненности", async () => {
+    const expected = [
+      { id: 3, day: "2026-11-07", notify_time: "14:30", text: "Позвонить" },
+    ];
+    const { db, calls } = fakeDb(expected);
+    const result = await loadDueNotifications(db, "2026-11-07", "14:30");
+    expect(result).toEqual(expected);
+    expect(calls[0].query).toContain("COALESCE(s.is_done, t.is_done) = 0");
+    expect(calls[0].query).toContain("COALESCE(s.text, t.text) AS text");
+    expect(calls[0].values).toEqual(["2026-11-07", "14:30"]);
+  });
+
+  it("formatNotificationText нормализует переносы строк и обрезает до лимита", () => {
+    expect(formatNotificationText("  строка 1\r\nстрока 2\nстрока 3  ")).toBe(
+      "строка 1 строка 2 строка 3",
+    );
+    const long = "а".repeat(205);
+    const formatted = formatNotificationText(long, 200);
+    expect([...formatted]).toHaveLength(200);
+    expect(formatted.endsWith("…")).toBe(true);
+  });
+});
+

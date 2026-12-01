@@ -5,11 +5,13 @@ import {
   cap,
   dateStr,
   monthBounds,
+  monthYearLabel,
   taskCountWord,
   todayStr,
   weekDays,
   weekStart,
   yearBounds,
+  yearRangeBounds,
 } from "./dates";
 
 describe("dateStr", () => {
@@ -29,6 +31,20 @@ describe("monthBounds", () => {
 describe("yearBounds", () => {
   it("returns first and last day of year", () => {
     expect(yearBounds(2026)).toEqual(["2026-01-01", "2026-12-31"]);
+  });
+});
+
+describe("yearRangeBounds", () => {
+  it("returns 3-year bounds for baseYear ± 1", () => {
+    expect(yearRangeBounds(2026)).toEqual(["2025-01-01", "2027-12-31"]);
+  });
+});
+
+describe("monthYearLabel", () => {
+  it("formats month name and year separated by slash", () => {
+    expect(monthYearLabel(2026, 2)).toBe("Март/2026");
+    expect(monthYearLabel(2025, 0)).toBe("Январь/2025");
+    expect(monthYearLabel(2027, 11)).toBe("Декабрь/2027");
   });
 });
 
@@ -119,18 +135,21 @@ describe("weekDays", () => {
 });
 
 describe("buildMonthCells", () => {
-  it("pads the first week up to Monday", () => {
+  it("pads the first week up to Monday and fills 42 cells (6 rows)", () => {
     // 1 ноября 2026 — воскресенье, значит 6 пустых ячеек (пн..сб)
     const cells = buildMonthCells(2026, 10);
+    expect(cells).toHaveLength(42);
     expect(cells.slice(0, 6)).toEqual([null, null, null, null, null, null]);
     expect(cells[6]).toBe("2026-11-01");
-    expect(cells.at(-1)).toBe("2026-11-30");
+    expect(cells[35]).toBe("2026-11-30");
+    expect(cells.slice(36)).toEqual([null, null, null, null, null, null]);
     expect(cells.filter(Boolean)).toHaveLength(30);
   });
 
-  it("handles leap February", () => {
+  it("handles leap February and keeps 42 cells", () => {
     // 1 февраля 2024 — четверг: 3 пустые ячейки (пн, вт, ср)
     const cells = buildMonthCells(2024, 1);
+    expect(cells).toHaveLength(42);
     expect(cells.slice(0, 3)).toEqual([null, null, null]);
     expect(cells[3]).toBe("2024-02-01");
     expect(cells.filter(Boolean)).toHaveLength(29);
